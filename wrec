@@ -1,0 +1,94 @@
+#!/usr/bin/env sh
+set -eu
+
+OUT_DIR="${HOME}/.local/share/audio-snips"
+mkdir -p "$OUT_DIR"
+
+TOGGLE_FILE="/tmp/audio-snips-recording"
+PW_DUMP_CACHE="/tmp/audio-snips-pw-dump.json"
+
+# Helper: send notification (needs libnotify/dunst)
+notify() {
+    # $1 = title, $2 = body
+    notify-send "Audio Snip: $1" "$2" || true
+}
+
+# Helper: get active window PID from Hyprland
+get_active_pid() {
+    hyprctl activewindow -j 2>/dev/null \
+    | jq -r '.pid // empty' 2>/dev/null
+}
+
+get_node_name_from_pid() {
+    PID="$1"
+
+    pw-dump > "$PW_DUMP_CACHE"
+
+    jq -r --argjson pid "$PID" '
+      .[] 
+      | select(.type=="PipeWire:Interface:Node") 
+      | select(.info.props."media.class" == "Stream/Output/Audio")
+      | select(.info.props."application.process.id" == $pid) 
+      | .info.props."node.name"
+    ' "$PW_DUMP_CACHE" 2>/dev/null | head -n 1
+}
+
+start_recording() {
+    FILE="${OUT_DIR}/snip-$(date +'%Y%m%d-%H%M%S').ogg"
+
+    PID="$(get_active_pid || true)"
+    if [ -z "${PID:-}" ]; then
+        notify "Failed" "Could not get active window PID."
+        exit 1
+    fi
+
+    NODE_NAME="$(get_node_name_from_pid "$PID" || true)"
+    if [ -z "${NODE_NAME:-}" ]; then
+        notify "Failed" "No PipeWire node for PID ${PID}."
+        exit 1
+    fi
+
+    # Start recording in background
+    pw-record --target "$NODE_NAME" "$FILE" &
+    REC_PID=$!
+
+    # Store state for toggle
+    printf '%s\n%s\n' "$REC_PID" "$FILE" > "$TOGGLE_FILE"
+
+    notify "Recording started" "Window PID: ${PID}, node: ${NODE_NAME}."
+}
+
+stop_recording() {
+    if [ ! -f "$TOGGLE_FILE" ]; then
+        # Nothing to stop
+        exit 0
+    fi
+
+    REC_PID="$(sed -n '1p' "$TOGGLE_FILE" 2>/dev/null || printf '')"
+    FILE="$(sed -n '2p' "$TOGGLE_FILE" 2>/dev/null || printf '')"
+
+    if [ -n "$REC_PID" ]; then
+        kill "$REC_PID" 2>/dev/null || true
+        wait "$REC_PID" 2>/dev/null || true
+    fi
+
+    rm -f "$TOGGLE_FILE" "$PW_DUMP_CACHE"
+
+    if [ -n "$FILE" ] && [ -f "$FILE" ]; then
+        FILE_URI="file://$(realpath "$FILE")"
+        printf '%s' "$FILE_URI" | wl-copy --type text/uri-list
+        notify "Recording finished" "Copied audio to clipboard:\n$(basename "$FILE")"
+    else
+        notify "Recording stopped" "No output file."
+    fi
+}
+
+# Toggle logic
+if [ -f "$TOGGLE_FILE" ]; then
+    # Already recording -> stop
+    stop_recording
+else
+    # Not recording -> start
+    start_recording
+fi
+
